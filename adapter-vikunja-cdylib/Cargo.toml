@@ -1,5 +1,5 @@
 [package]
-name = "cal-adapter-vikunja-cdylib"
+name = "adapter-vikunja-cdylib"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 plugin-sdk.workspace = true
-cal-adapter-vikunja-plugin = { path = "../cal-adapter-vikunja-plugin" }
+adapter-vikunja-plugin = { path = "../adapter-vikunja-plugin" }
 
 [lints]
 workspace = true

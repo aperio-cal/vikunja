@@ -1,5 +1,5 @@
 [package]
-name = "cal-adapter-vikunja-plugin"
+name = "adapter-vikunja-plugin"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 plugin-sdk.workspace = true
-cal-adapter-vikunja = { path = "../cal-adapter-vikunja" }
+adapter-vikunja = { path = "../adapter-vikunja" }
 cal-core.workspace = true
 
 serde.workspace = true

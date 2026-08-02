@@ -1,7 +1,7 @@
 //! Vikunja tasks adapter packaged as a plugin (DESIGN.md §20).
 //!
 //! Single-capability tasks adapter — same shape as
-//! cal-adapter-todoist-plugin, but Vikunja additionally needs
+//! adapter-todoist-plugin, but Vikunja additionally needs
 //! the self-hosted instance's `server_url`.
 //!
 //! ## Init config
@@ -15,7 +15,7 @@
 
 use std::os::raw::{c_char, c_void};
 
-use cal_adapter_vikunja::VikunjaAdapter;
+use adapter_vikunja::VikunjaAdapter;
 use cal_core::adapter::{Capability, Credentials as CalCredentials};
 use cal_core::types::{MemberRight, NewTask};
 use cal_core::TasksFeature;

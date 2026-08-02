@@ -33,9 +33,9 @@ fn manifest() -> PluginManifest {
 
 fn register() -> PluginManager {
     let m = PluginManager::new("0.1.0");
-    let d: *mut AperioPlugin = unsafe { cal_adapter_vikunja_plugin::build_descriptor() };
+    let d: *mut AperioPlugin = unsafe { adapter_vikunja_plugin::build_descriptor() };
     assert!(!d.is_null());
-    let dx: unsafe extern "C" fn(*mut AperioPlugin) = cal_adapter_vikunja_plugin::DESTROY_FN;
+    let dx: unsafe extern "C" fn(*mut AperioPlugin) = adapter_vikunja_plugin::DESTROY_FN;
     m.register_static(manifest(), d, dx).unwrap();
     m
 }
