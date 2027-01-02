@@ -71,7 +71,7 @@
 
 use cal_core::{
     MemberRight, MovedFrom, NewTask, RecurrenceFrequency, Section, Task, TaskList, TaskListShare,
-    TaskPart, TaskPriority, TaskRecurrence, TaskStatus, TaskUser,
+    TaskPart, TaskPriority, TaskRecurrence, TaskStatus, TaskUser, UnreadRepeat,
 };
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -773,10 +773,16 @@ pub async fn create_task(
 pub async fn update_task(client: &VikunjaClient, task: &Task) -> VikunjaResult<Task> {
     let task_id = parse_id(&task.id, "task id")?;
     let path = format!("/tasks/{task_id}");
+    let mut body = task_to_body(task);
+    if let Some((after, mode)) = repeat_as_it_stands(client, &path, task).await? {
+        body.repeat_after = after;
+        body.repeat_mode = mode;
+        body.percent_done = status_percent_done(task.status, goes_on(after, mode));
+    }
     let entry: TaskEntry = match client.version().await? {
-        crate::api::ApiVersion::V1 => client.post_json(&path, &task_to_body(task)).await?,
+        crate::api::ApiVersion::V1 => client.post_json(&path, &body).await?,
         crate::api::ApiVersion::V2 => {
-            let mut body = serde_json::to_value(task_to_body(task))
+            let mut body = serde_json::to_value(body)
                 .map_err(|e| VikunjaError::Protocol(format!("serialize task body: {e}")))?;
             if let Some(obj) = body.as_object_mut() {
                 for key in ["due_date", "start_date", "end_date", "description"] {
@@ -840,6 +846,30 @@ pub async fn update_task(client: &VikunjaClient, task: &Task) -> VikunjaResult<T
         .await
         .map_err(|err| err.after_landed(cal_core::PARENT_STEP))?;
     Ok(mapped)
+}
+
+/// The `(repeat_after, repeat_mode)` Vikunja holds, where the save leaves the repeat alone.
+/// A save writes both, and a task of Aperio's does not say all of them: neither a period of
+/// some hours, nor that it counts from the completion. `None` where the save says how the
+/// task repeats, or that it does not.
+async fn repeat_as_it_stands(
+    client: &VikunjaClient,
+    path: &str,
+    task: &Task,
+) -> VikunjaResult<Option<(i64, i32)>> {
+    let native = task.recurrence.as_ref();
+    let native = native.filter(|rule| !cal_core::recurrence_needs_extras(rule));
+    if native.is_none() && task.unread_repeat.is_none() {
+        return Ok(None);
+    }
+    let TaskEntry {
+        repeat_after,
+        repeat_mode,
+        ..
+    } = client.get_json(path).await?;
+    let reads = recurrence_from_vikunja(repeat_after, repeat_mode);
+    let stays = native.is_none() || reads.as_ref() == native;
+    Ok(stays.then_some((repeat_after, repeat_mode)))
 }
 
 /// Read the task's current `parenttask` relations from an authoritative
@@ -1604,9 +1634,10 @@ const SECONDS_PER_WEEK: i64 = 604_800;
 ///   - otherwise a positive `repeat_after` → weekly when it's a whole
 ///     number of weeks, else daily when it's a whole number of days.
 ///
-/// Sub-day periods, and `repeat_mode == 2`'s "from completion" anchor,
-/// have no task-recurrence equivalent and collapse (the anchor is lost).
-/// `None` ⇒ no recurrence.
+/// Sub-day periods ([`unread_period`]), and `repeat_mode == 2`'s "from
+/// completion" anchor, have no task-recurrence equivalent and collapse. A
+/// save leaves both with Vikunja ([`repeat_as_it_stands`]).
+/// `None` ⇒ no recurrence Aperio can show.
 fn recurrence_from_vikunja(repeat_after: i64, repeat_mode: i32) -> Option<TaskRecurrence> {
     let simple = |frequency, interval: i64| {
         Some(TaskRecurrence {
@@ -1636,6 +1667,18 @@ fn recurrence_from_vikunja(repeat_after: i64, repeat_mode: i32) -> Option<TaskRe
         // day-granular task recurrence — leave it unset rather than lie.
         None
     }
+}
+
+/// The period of a task that [`recurrence_from_vikunja`] has no rule for, in
+/// the largest unit it is a whole number of.
+fn unread_period(repeat_after: i64) -> Option<UnreadRepeat> {
+    let units = [(3600, "HOURLY"), (60, "MINUTELY"), (1, "SECONDLY")];
+    let (unit, name) = units
+        .into_iter()
+        .find(|(unit, _)| repeat_after % unit == 0)?;
+    (repeat_after > 0).then(|| UnreadRepeat::Rule {
+        rrule: format!("FREQ={name};INTERVAL={}", repeat_after / unit),
+    })
 }
 
 /// Aperio recurrence → Vikunja `(repeat_after_seconds, repeat_mode)`.
@@ -1725,11 +1768,17 @@ fn map_task(entry: TaskEntry, list_id: &str) -> Task {
         );
     }
 
+    let unread_repeat = match recurrence {
+        Some(_) => None,
+        None => unread_period(entry.repeat_after),
+    };
+
     Task {
         left_out: Vec::new(),
         pending: None,
         was: None,
         original_left_in: None,
+        unread_repeat,
         assignees: entry
             .assignees
             .unwrap_or_default()
@@ -1817,6 +1866,12 @@ fn vikunja_body_extras(
     (description, repeat_after, repeat_mode)
 }
 
+/// Whether Vikunja goes on with the next turn of a task with this period and mode once it is
+/// done: a monthly one (mode 1) has no period.
+fn goes_on(repeat_after: i64, repeat_mode: i32) -> bool {
+    repeat_after != 0 || repeat_mode == 1
+}
+
 /// Vikunja's `percent_done` for an Aperio status. Vikunja has no boolean
 /// in-progress state, so InProgress rides `percent_done` (any non-zero
 /// fraction reads back as InProgress); Open/Cancelled are 0, Completed is 1
@@ -1864,7 +1919,7 @@ fn new_task_to_body(new: &NewTask) -> TaskEntry {
         title: Some(new.title.clone()),
         description,
         done: matches!(new.status, TaskStatus::Completed),
-        percent_done: status_percent_done(new.status, repeat_after != 0),
+        percent_done: status_percent_done(new.status, goes_on(repeat_after, repeat_mode)),
         done_at: None,
         due_date: combine_date_time(new.deadline_date, new.deadline_time),
         start_date: combine_date_time(new.scheduled_date, new.scheduled_time),
@@ -1930,7 +1985,7 @@ fn task_to_body(task: &Task) -> TaskEntry {
         title: Some(task.title.clone()),
         description,
         done: matches!(task.status, TaskStatus::Completed),
-        percent_done: status_percent_done(task.status, repeat_after != 0),
+        percent_done: status_percent_done(task.status, goes_on(repeat_after, repeat_mode)),
         // We never write `done_at` ourselves — Vikunja sets it
         // server-side when `done` flips to true.
         done_at: None,
@@ -2333,6 +2388,10 @@ mod tests {
         assert_eq!(status_percent_done(TaskStatus::Completed, true), 0.0);
         // A one-off keeps the honest 1.0 — nothing reopens it.
         assert_eq!(status_percent_done(TaskStatus::Completed, false), 1.0);
+        // A monthly one is reopened too, though it has no period.
+        let monthly = recurrence_from_vikunja(0, 1).unwrap();
+        let (after, mode) = recurrence_to_vikunja(&monthly).unwrap();
+        assert!(goes_on(after, mode) && !goes_on(0, 0));
         // Everything else is unchanged by the repeat.
         assert_eq!(status_percent_done(TaskStatus::InProgress, true), 0.5);
         assert_eq!(status_percent_done(TaskStatus::InProgress, false), 0.5);
@@ -2538,6 +2597,100 @@ mod tests {
         assert_eq!(daily.interval, 3);
         assert!(recurrence_from_vikunja(0, 0).is_none());
         assert!(recurrence_from_vikunja(3_600, 0).is_none());
+    }
+
+    #[test]
+    fn a_period_of_hours_is_named_as_it_is() {
+        let read = |repeat_after| {
+            let entry = TaskEntry {
+                id: 7,
+                repeat_after,
+                ..TaskEntry::default()
+            };
+            map_task(entry, "3").unread_repeat
+        };
+        let rule = |rrule: &str| {
+            Some(UnreadRepeat::Rule {
+                rrule: rrule.into(),
+            })
+        };
+        assert_eq!(read(4 * 3_600), rule("FREQ=HOURLY;INTERVAL=4"));
+        assert_eq!(read(90 * 60), rule("FREQ=MINUTELY;INTERVAL=90"));
+        assert_eq!(read(61), rule("FREQ=SECONDLY;INTERVAL=61"));
+        assert_eq!(read(86_400), None, "every day");
+        assert_eq!(read(0), None);
+    }
+
+    /// A save writes the whole repeat: what Aperio cannot say of it is read first and goes
+    /// back as it stands. One the save changes is written.
+    #[tokio::test]
+    async fn a_save_leaves_the_repeat_vikunja_holds() {
+        let daily = TaskRecurrence {
+            frequency: RecurrenceFrequency::Daily,
+            interval: 3,
+            day_of_week: None,
+            day_of_month: None,
+            end: None,
+            anchor: Default::default(),
+            placement: Default::default(),
+            fixed_dates: None,
+        };
+        let weekly = TaskRecurrence {
+            frequency: RecurrenceFrequency::Weekly,
+            interval: 1,
+            ..daily.clone()
+        };
+        let hours = UnreadRepeat::Rule {
+            rrule: "FREQ=HOURLY;INTERVAL=4".into(),
+        };
+        // (the rule, the unread one, what stands there, what is written)
+        for (recurrence, unread_repeat, stands, written) in [
+            (None, Some(hours), (14_400, 2), (14_400, 2)),
+            (Some(daily), None, (259_200, 2), (259_200, 2)),
+            (Some(weekly), None, (259_200, 2), (604_800, 0)),
+        ] {
+            let mut server = Server::new_async().await;
+            let stored = serde_json::json!({
+                "id": 7, "project_id": 3, "title": "Blumen",
+                "repeat_after": stands.0, "repeat_mode": stands.1,
+            });
+            let _read = server
+                .mock("GET", "/api/v1/tasks/7")
+                .with_status(200)
+                .with_body(stored.to_string())
+                .create_async()
+                .await;
+            let save = server
+                .mock("POST", "/api/v1/tasks/7")
+                .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                    "repeat_after": written.0, "repeat_mode": written.1,
+                })))
+                .with_status(200)
+                .with_body(stored.to_string())
+                .create_async()
+                .await;
+            let _others = server
+                .mock("POST", "/api/v1/tasks/7/assignees/bulk")
+                .with_status(200)
+                .with_body("{}")
+                .create_async()
+                .await;
+            let _views = server
+                .mock("GET", "/api/v1/projects/3/views")
+                .with_status(200)
+                .with_body("[]")
+                .create_async()
+                .await;
+            let task = Task {
+                recurrence,
+                unread_repeat,
+                ..task_fixture("7", "3", None)
+            };
+            update_task(&fixture_client(&server.url()), &task)
+                .await
+                .unwrap();
+            save.assert_async().await;
+        }
     }
 
     #[test]
@@ -3071,6 +3224,7 @@ mod tests {
             deadline_time: None,
             recurrence: None,
             parent_id: None,
+            unread_repeat: None,
             resurface_date: None,
             moved_from: Default::default(),
             series_id: None,
